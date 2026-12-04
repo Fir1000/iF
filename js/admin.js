@@ -1243,6 +1243,66 @@ async function initSettings() {
 }
 
 /* =====================================================================
+   QR CODE หน้าร้าน (Dashboard) — ลูกค้าสแกนเปิดเว็บ
+   ===================================================================== */
+
+function initShopQr() {
+  const canvas = document.getElementById('shopQr');
+  if (!canvas) return;
+  const url = new URL('../', location.href).href;   // หน้าแรกของเว็บ (เช่น https://fir1000.github.io/iF/)
+  document.getElementById('shopQrUrl').textContent = url;
+  document.getElementById('qrPosterUrl').textContent = url.replace(/^https?:\/\//, '').replace(/\/$/, '');
+
+  if (typeof qrcode !== 'function') {
+    canvas.replaceWith(Object.assign(document.createElement('p'), { className: 'muted', textContent: 'โหลดตัวสร้าง QR ไม่สำเร็จ กรุณารีเฟรชหน้า' }));
+    document.querySelectorAll('#qrDownload, #qrPrint').forEach(b => { b.disabled = true; });
+    return;
+  }
+
+  // วาด QR ลง canvas (สีเข้มของแบรนด์ ระดับแก้ข้อผิดพลาด Q = สแกนติดแม้พิมพ์ไม่ชัด)
+  const qr = qrcode(0, 'Q');
+  qr.addData(url);
+  qr.make();
+  function draw(target, size) {
+    const n = qr.getModuleCount();
+    const quiet = 4;
+    const cell = Math.floor(size / (n + quiet * 2));
+    const real = cell * (n + quiet * 2);
+    target.width = target.height = real;
+    const ctx = target.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, real, real);
+    ctx.fillStyle = '#7c2d12';
+    for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) {
+      if (qr.isDark(r, c)) ctx.fillRect((c + quiet) * cell, (r + quiet) * cell, cell, cell);
+    }
+    return target;
+  }
+  draw(canvas, 480);
+  const big = draw(document.createElement('canvas'), 1200);
+  const bigUrl = big.toDataURL('image/png');
+  document.getElementById('qrPosterImg').src = bigUrl;
+
+  document.getElementById('qrDownload').addEventListener('click', () => {
+    const a = document.createElement('a');
+    a.href = bigUrl;
+    a.download = 'iF-QR-หน้าร้าน.png';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  });
+  document.getElementById('qrPrint').addEventListener('click', () => {
+    document.body.classList.add('print-qr');
+    window.addEventListener('afterprint', () => document.body.classList.remove('print-qr'), { once: true });
+    window.print();
+  });
+  document.getElementById('qrCopy').addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(url); showToast('คัดลอกลิงก์แล้ว', 'success'); }
+    catch { prompt('คัดลอกลิงก์นี้', url); }
+  });
+}
+
+/* =====================================================================
    BOOT
    ===================================================================== */
 
@@ -1253,7 +1313,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   OrderAlert.start();
 
   try {
-    if (page === 'dashboard') await initDashboard();
+    if (page === 'dashboard') { initShopQr(); await initDashboard(); }
     if (page === 'stores') await initStores();
     if (page === 'products') await initProducts();
     if (page === 'orders') await initOrders();

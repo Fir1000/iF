@@ -256,3 +256,32 @@ dialog.modal::backdrop { background: rgba(40, 20, 10, .5); }
 .badge-me { display: inline-block; margin-left: 6px; padding: 1px 8px; border-radius: 999px; background: var(--green-100, #e6f4ea); color: var(--green-900, #14532d); font-size: 12px; }
 .settings-row { display: grid; gap: 0 14px; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); }
 .contact-cell { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; margin-top: 2px; }
+
+/* ---------- QR Code หน้าร้าน ---------- */
+.qr-card { display: flex; gap: 20px; align-items: center; flex-wrap: wrap; margin-bottom: 18px; }
+.qr-box { flex: none; padding: 8px; background: #fff; border: 1px solid var(--line); border-radius: 14px; }
+.qr-box canvas { display: block; width: 180px; height: 180px; }
+.qr-info { flex: 1 1 260px; min-width: 0; }
+.qr-info h2 { margin: 0 0 6px; }
+.qr-info .muted { margin: 0 0 8px; font-size: 14px; }
+.qr-url { margin: 0 0 12px; font-size: 14px; overflow-wrap: anywhere; color: var(--ink-2); }
+.qr-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.qr-poster { display: none; }
+
+@media print {
+  body.print-qr > *:not(#adminShell),
+  body.print-qr #adminShell > *:not(.admin-main),
+  body.print-qr .admin-main > *:not(#qrPoster) { display: none !important; }
+  body.print-qr, body.print-qr .admin-main { background: #fff !important; padding: 0 !important; margin: 0 !important; }
+  body.print-qr #adminShell { display: block !important; }
+  body.print-qr .qr-poster {
+    display: flex !important; flex-direction: column; align-items: center; justify-content: center;
+    min-height: 95vh; text-align: center; color: #7c2d12; font-family: var(--font-head);
+  }
+  .qr-poster-logo { width: 90px; height: 90px; }
+  .qr-poster h1 { font-size: 34pt; margin: 10px 0 4px; }
+  .qr-poster-sub { font-size: 18pt; margin: 0 0 18px; color: #333; }
+  .qr-poster-qr { width: 11cm; height: 11cm; }
+  .qr-poster-url { font-size: 14pt; margin-top: 12px; color: #333; }
+  @page { size: A4; margin: 1cm; }
+}
