@@ -4,7 +4,7 @@
    ===================================================================== */
 
 // หน้า login ใช้ร่วมกับลูกค้า (../login.html) — Admin เข้าแล้วถูกส่งมาที่หลังร้านอัตโนมัติ
-const LOGIN_URL = '../login.html?next=' + encodeURIComponent('admin/' + (location.pathname.split('/').pop() || 'dashboard.html'));
+const LOGIN_URL = '../login.html?next=' + encodeURIComponent('admin/' + (location.pathname.split('/').pop() || 'orders.html'));
 const ADMIN_STORE_KEY = 'if_admin_store';
 
 const Admin = {
@@ -103,34 +103,54 @@ const OrderAlert = {
     });
   },
 
-  // แจ้งเตือนเมื่อลูกค้ากด "จ่ายแล้วเรียบร้อย" (ออเดอร์ที่ยังไม่จ่ายแค่โหลดรายการใหม่ ไม่ส่งเสียง)
-  notify(order) {
-    showToast(`💰 ลูกค้าแจ้งโอนแล้ว ${order?.order_number || ''} — ${order?.store_name || ''} · รอยืนยันออเดอร์`, 'success', 8000);
+  // ออเดอร์ใหม่ (kind = 'new') / ลูกค้ากด "จ่ายแล้วเรียบร้อย" (kind = 'paid')
+  // = ป๊อปอัปในหน้า + เสียง + สั่น + แจ้งเตือนของระบบ (แถบแจ้งเตือนมือถือ)
+  async notify(order, kind) {
+    const full = await this.fetchOrder(order?.id) || order || {};
+    const items = (full.shop_order_items || []).map(i => `${i.product_name} ×${i.quantity}`);
+    const list = items.slice(0, 4).join(', ') + (items.length > 4 ? ` +อีก ${items.length - 4} รายการ` : '');
+    const msg = kind === 'paid'
+      ? { title: `💰 ลูกค้าแจ้งโอนแล้ว ${formatPrice(full.total_amount)}`,
+          body: `${full.order_number || ''} · ${full.customer_name || ''} — ตรวจยอดแล้วกดยืนยันออเดอร์` }
+      : { title: `🛒 ออเดอร์ใหม่! ${full.store_name || ''} · ${formatPrice(full.total_amount)}`,
+          body: `${full.customer_name || ''} · ${full.address || ''}${list ? ' — ' + list : ''}` };
+
+    showToast(`${msg.title} — ${full.customer_name || ''}`, 'success', 8000);
     this.chime();
     if (this.enabled) navigator.vibrate?.([200, 100, 200]);
     if (document.hidden) {
       this.unread++;
-      document.title = `(${this.unread}) 💰 รอยืนยันออเดอร์! · ${this.baseTitle}`;
+      document.title = `(${this.unread}) ${kind === 'paid' ? '💰' : '🛒'} ออเดอร์ใหม่! · ${this.baseTitle}`;
     }
+    AdminPush.local(msg, order?.id);
     this.onNew?.();
   },
 
+  async fetchOrder(id) {
+    if (!id) return null;
+    const { data } = await sb.from('shop_orders')
+      .select('id,order_number,store_name,customer_name,address,total_amount,shop_order_items(product_name,quantity)')
+      .eq('id', id).maybeSingle();
+    return data;
+  },
+
   onInsert(order) {
-    // ออเดอร์เก่า (ก่อนมีระบบ QR) ไม่มี payment_status -> แจ้งเตือนแบบเดิม
-    if (!order?.payment_status) { this.notify(order); return; }
-    this.onNew?.();
+    if (!order?.id || this.seenNew.has(order.id)) return;
+    this.seenNew.add(order.id);
+    this.notify(order, 'new');
   },
 
   onUpdate(order) {
     const fresh = order?.paid_at && Date.now() - new Date(order.paid_at).getTime() < 2 * 60 * 1000;
     if (order?.payment_status === 'waiting' && order.status === 'pending' && fresh && !this.seen.has(order.id)) {
       this.seen.add(order.id);
-      this.notify(order);
+      this.notify(order, 'paid');
     } else {
       this.onNew?.();
     }
   },
 
+  seenNew: new Set(),
   seen: new Set(),
 
   renderButton() {
@@ -172,6 +192,165 @@ const OrderAlert = {
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'shop_orders' }, payload => this.onInsert(payload.new))
       .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'shop_orders' }, payload => this.onUpdate(payload.new))
       .subscribe();
+  }
+};
+
+/* ---------- แจ้งเตือนบนมือถือ (Web Push): ขึ้นที่แถบแจ้งเตือนแม้ปิดหน้าเว็บไปแล้ว ---------- */
+
+const VAPID_PUBLIC_KEY = 'BBfgkiCXlcjlVQxB7eZIditAqovzUjIfX941GOPJZa-ha7YJBwhLYdF1cr2AE4WSHfZ3yFSsybdsDD3bufx1GB8';
+
+const AdminPush = {
+  btn: null,
+  menu: null,
+  sub: null,
+
+  supported() {
+    return 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window && window.isSecureContext;
+  },
+
+  isIos() { return /iphone|ipad|ipod/i.test(navigator.userAgent); },
+
+  async registration() {
+    return navigator.serviceWorker.register(new URL('../sw.js', location.href).href);
+  },
+
+  // แจ้งเตือนจากหน้าเว็บที่เปิดค้างไว้ (ไม่ต้องพึ่งเซิร์ฟเวอร์) — tag เดียวกับ push จะไม่ขึ้นซ้ำ
+  async local(msg, orderId) {
+    if (!document.hidden || !this.supported() || Notification.permission !== 'granted') return;
+    try {
+      const reg = await navigator.serviceWorker.getRegistration(new URL('../', location.href).href);
+      await reg?.showNotification(msg.title, {
+        body: msg.body,
+        tag: orderId ? `order-${orderId}` : undefined,
+        icon: new URL('../assets/icon-192.png?v=2', location.href).href,
+        badge: new URL('../assets/icon-192.png?v=2', location.href).href,
+        vibrate: [200, 100, 200],
+        data: { url: new URL(orderId ? `orders.html?open=${orderId}` : 'orders.html', location.href).href }
+      });
+    } catch (err) { console.warn('notification', err); }
+  },
+
+  render() {
+    const b = this.btn;
+    if (!b) return;
+    b.classList.remove('pending', 'off');
+    if (!this.supported()) {
+      b.hidden = !this.isIos();
+      b.textContent = '📲 แจ้งเตือน';
+      b.classList.add('off');
+      return;
+    }
+    if (Notification.permission === 'denied') {
+      b.textContent = '🔕 แจ้งเตือนถูกบล็อก';
+      b.classList.add('off');
+    } else if (this.sub && Notification.permission === 'granted') {
+      b.textContent = '📲 แจ้งเตือนเปิด';
+    } else {
+      b.textContent = '📲 เปิดแจ้งเตือน';
+      b.classList.add('pending');
+    }
+  },
+
+  async subscribe() {
+    const perm = await Notification.requestPermission();
+    this.render();
+    if (perm !== 'granted') { showToast('ยังไม่ได้อนุญาตการแจ้งเตือน', 'error', 5000); return; }
+    try {
+      const reg = await this.registration();
+      await navigator.serviceWorker.ready;
+      const key = Uint8Array.from(atob(VAPID_PUBLIC_KEY.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+      this.sub = await reg.pushManager.getSubscription()
+        || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+      const j = this.sub.toJSON();
+      const { error } = await sb.rpc('shop_push_subscribe', {
+        p_endpoint: j.endpoint, p_p256dh: j.keys.p256dh, p_auth: j.keys.auth, p_user_agent: navigator.userAgent
+      });
+      if (error) throw error;
+      showToast('เปิดแจ้งเตือนบนเครื่องนี้แล้ว 🔔 มีออเดอร์ใหม่จะเด้งที่แถบแจ้งเตือน', 'success', 6000);
+    } catch (err) {
+      console.error(err);
+      const missing = /shop_push_subscribe|function .* does not exist|PGRST202/i.test(err?.message || '') || err?.code === 'PGRST202';
+      showToast(missing
+        ? 'แจ้งเตือนตอนเปิดหน้าเว็บใช้ได้แล้ว · แจ้งเตือนตอนปิดเว็บต้องรันไฟล์ sql/2026-12-06_admin_push.sql ก่อน'
+        : 'เปิดแจ้งเตือนไม่สำเร็จ: ' + translateError(err), missing ? 'success' : 'error', 8000);
+    }
+    this.render();
+  },
+
+  async unsubscribe() {
+    const endpoint = this.sub?.endpoint;
+    try { await this.sub?.unsubscribe(); } catch { /* ignore */ }
+    this.sub = null;
+    if (endpoint) await sb.rpc('shop_push_unsubscribe', { p_endpoint: endpoint });
+    showToast('ปิดแจ้งเตือนบนเครื่องนี้แล้ว', 'success');
+    this.render();
+  },
+
+  async test() {
+    const { data, error } = await sb.functions.invoke('order-push', { body: { kind: 'test' } });
+    if (error || !data?.sent) {
+      showToast('ส่งทดสอบไม่สำเร็จ — ระบบแจ้งเตือนฝั่งเซิร์ฟเวอร์ยังไม่พร้อม', 'error', 6000);
+      return;
+    }
+    showToast('ส่งแจ้งเตือนทดสอบแล้ว ดูที่แถบแจ้งเตือนของเครื่อง', 'success');
+  },
+
+  toggleMenu(show) {
+    if (!this.menu) {
+      this.menu = document.createElement('div');
+      this.menu.className = 'push-menu';
+      this.menu.hidden = true;
+      this.menu.innerHTML = `
+        <p>🔔 เครื่องนี้จะได้รับแจ้งเตือนเมื่อมีออเดอร์ใหม่ แม้ปิดหน้าเว็บอยู่</p>
+        <button type="button" class="btn btn-sm btn-primary" data-push="test">ส่งแจ้งเตือนทดสอบ</button>
+        <button type="button" class="btn btn-sm btn-ghost" data-push="off">ปิดแจ้งเตือนบนเครื่องนี้</button>`;
+      this.btn.after(this.menu);
+      this.menu.addEventListener('click', e => {
+        const act = e.target.closest('[data-push]')?.dataset.push;
+        if (!act) return;
+        this.toggleMenu(false);
+        if (act === 'test') this.test();
+        if (act === 'off') this.unsubscribe();
+      });
+      document.addEventListener('click', e => {
+        if (!this.menu.hidden && !this.menu.contains(e.target) && e.target !== this.btn) this.toggleMenu(false);
+      });
+    }
+    this.menu.hidden = !(show ?? this.menu.hidden);
+  },
+
+  async start() {
+    const topbar = document.querySelector('.admin-topbar');
+    this.btn = document.createElement('button');
+    this.btn.type = 'button';
+    this.btn.id = 'pushBtn';
+    this.btn.className = 'sound-btn push-btn';
+    topbar?.insertBefore(this.btn, document.getElementById('soundBtn') || document.getElementById('adminEmail'));
+    this.btn.addEventListener('click', () => {
+      if (!this.supported()) {
+        alert('บน iPhone/iPad: เปิดเว็บนี้ใน Safari > กดปุ่มแชร์ > "เพิ่มไปยังหน้าจอโฮม" แล้วเปิดหลังร้านจากไอคอน iF จึงจะรับแจ้งเตือนได้');
+        return;
+      }
+      if (Notification.permission === 'denied') {
+        alert('เบราว์เซอร์บล็อกการแจ้งเตือนของเว็บนี้อยู่\n\nกดไอคอน 🔒 หน้าแถบที่อยู่ > การแจ้งเตือน > อนุญาต แล้วรีเฟรชหน้า');
+        return;
+      }
+      if (this.sub && Notification.permission === 'granted') { this.toggleMenu(); return; }
+      this.subscribe();
+    });
+    if (this.supported()) {
+      try {
+        const reg = await navigator.serviceWorker.getRegistration(new URL('../', location.href).href);
+        this.sub = await reg?.pushManager.getSubscription() || null;
+        // เครื่องเคยเปิดไว้แล้ว: บันทึกซ้ำเผื่อ Admin คนอื่นใช้เครื่องนี้ หรือเพิ่งรัน SQL
+        if (this.sub && Notification.permission === 'granted') {
+          const j = this.sub.toJSON();
+          sb.rpc('shop_push_subscribe', { p_endpoint: j.endpoint, p_p256dh: j.keys.p256dh, p_auth: j.keys.auth, p_user_agent: navigator.userAgent })
+            .then(() => {}, () => {});
+        }
+      } catch { /* ignore */ }
+    }
+    this.render();
   }
 };
 
@@ -812,54 +991,81 @@ async function initAddresses() {
    ===================================================================== */
 
 async function initOrders() {
-  const tbody = document.getElementById('orderTable');
+  const list = document.getElementById('orderList');
+  const tabsEl = document.getElementById('orderTabs');
   const search = document.getElementById('orderSearch');
   const storeFilter = document.getElementById('orderStore');
-  const statusFilter = document.getElementById('statusFilter');
   const dialog = document.getElementById('orderDialog');
-  const PAGE_SIZE = 50;
+  const PAGE_SIZE = 30;
+  const ACTIVE = ['pending', 'accepted', 'preparing', 'ready'];
   let orders = [];
   let page = 0;
 
-  fillStoreSelect(storeFilter, await fetchStores(), { allowAll: true });
-  statusFilter.innerHTML = '<option value="">ทุกสถานะ</option>' +
-    '<optgroup label="การชำระเงิน">' +
-    Object.entries(PAYMENT_STATUS).map(([k, v]) => `<option value="pay:${k}">💳 ${escapeHtml(v.label)}</option>`).join('') +
-    '</optgroup><optgroup label="สถานะออเดอร์">' +
-    Object.entries(ORDER_STATUS).map(([k, v]) => `<option value="${k}">${escapeHtml(v.label)}</option>`).join('') +
-    '</optgroup>';
-  // ลิงก์ orders.html?filter=pay:waiting เปิดรายการที่รอยืนยันได้ทันที
-  const preset = new URLSearchParams(location.search).get('filter');
-  if (preset && [...statusFilter.options].some(o => o.value === preset)) statusFilter.value = preset;
+  // แท็บกรอง: ค่าเริ่มต้น = ออเดอร์ที่ยังต้องทำ
+  const TABS = [
+    { key: 'active',    label: '🔥 ต้องทำ',      q: q => q.in('status', ACTIVE) },
+    { key: 'waiting',   label: '💰 รอยืนยันโอน', q: q => q.eq('payment_status', 'waiting').neq('status', 'cancelled') },
+    { key: 'unpaid',    label: '⏳ ยังไม่จ่าย',   q: q => q.eq('payment_status', 'unpaid').eq('status', 'pending') },
+    { key: 'cooking',   label: '👨‍🍳 กำลังทำ',   q: q => q.in('status', ['accepted', 'preparing']) },
+    { key: 'ready',     label: '🛵 พร้อมส่ง',    q: q => q.eq('status', 'ready') },
+    { key: 'completed', label: '✅ เสร็จสิ้น',    q: q => q.eq('status', 'completed') },
+    { key: 'cancelled', label: '❌ ยกเลิก',      q: q => q.eq('status', 'cancelled') },
+    { key: 'all',       label: 'ทั้งหมด',        q: q => q }
+  ];
+  const params = new URLSearchParams(location.search);
+  const legacy = { 'pay:waiting': 'waiting', 'pay:unpaid': 'unpaid', completed: 'completed', cancelled: 'cancelled', ready: 'ready' };
+  let tab = TABS.find(t => t.key === (legacy[params.get('filter')] || params.get('filter')))?.key || 'active';
 
-  function statusSelect(o) {
-    return `<select class="status-select ${ORDER_STATUS[o.status]?.cls || ''}" data-act="status" aria-label="สถานะคำสั่งซื้อ">
-      ${Object.entries(ORDER_STATUS).map(([k, v]) =>
-        `<option value="${k}" ${k === o.status ? 'selected' : ''}>${escapeHtml(v.label)}</option>`).join('')}
-    </select>`;
+  fillStoreSelect(storeFilter, await fetchStores(), { allowAll: true });
+
+  function renderTabs(counts = {}) {
+    tabsEl.innerHTML = TABS.map(t => {
+      const n = counts[t.key];
+      const hot = (t.key === 'waiting' || t.key === 'active') && n > 0;
+      return `<button type="button" class="order-tab ${t.key === tab ? 'active' : ''} ${hot ? 'hot' : ''}" data-tab="${t.key}" aria-pressed="${t.key === tab}">
+        ${escapeHtml(t.label)}${n != null && t.key !== 'all' ? ` <span class="tab-count">${n}</span>` : ''}</button>`;
+    }).join('');
+  }
+
+  function scoped(q) {
+    return storeFilter.value ? q.eq('store_id', storeFilter.value) : q;
+  }
+
+  async function loadCounts() {
+    const res = await Promise.all(TABS.filter(t => t.key !== 'all').map(async t => {
+      const { count } = await t.q(scoped(sb.from('shop_orders').select('id', { count: 'exact', head: true })));
+      return [t.key, count ?? 0];
+    }));
+    renderTabs(Object.fromEntries(res));
   }
 
   async function load(append = false) {
     if (!append) page = 0;
     let query = sb.from('shop_orders')
-      .select('*', { count: 'exact' })
+      .select('*, shop_order_items(product_name,quantity,price,subtotal)', { count: 'exact' })
       .order('created_at', { ascending: false })
       .range(page * PAGE_SIZE, page * PAGE_SIZE + PAGE_SIZE - 1);
 
     const q = search.value.replace(/[,()%*\\"']/g, ' ').trim();
     if (q) query = query.or(`order_number.ilike.%${q}%,customer_name.ilike.%${q}%,phone.ilike.%${q.replace(/[^0-9+]/g, '') || q}%`);
-    if (storeFilter.value) query = query.eq('store_id', storeFilter.value);
-    const f = statusFilter.value;
-    if (f.startsWith('pay:')) query = query.eq('payment_status', f.slice(4)).neq('status', 'cancelled');
-    else if (f) query = query.eq('status', f);
+    query = TABS.find(t => t.key === tab).q(scoped(query));
 
     const { data, error, count } = await query;
-    if (error) { tbody.innerHTML = `<tr><td colspan="9">${escapeHtml(translateError(error))}</td></tr>`; return; }
+    if (error) { list.innerHTML = `<p class="notice notice-error">${escapeHtml(translateError(error))}</p>`; return; }
 
     orders = append ? orders.concat(data) : data;
     document.getElementById('orderCount').textContent = `พบ ${Number(count || 0).toLocaleString('th-TH')} รายการ`;
     document.getElementById('loadMore').hidden = orders.length >= (count || 0);
     render();
+    loadCounts();
+  }
+
+  function timeAgo(iso) {
+    const min = Math.floor((Date.now() - new Date(iso).getTime()) / 60000);
+    if (min < 1) return 'เมื่อสักครู่';
+    if (min < 60) return `${min} นาทีที่แล้ว`;
+    if (min < 24 * 60) return `${Math.floor(min / 60)} ชม.ที่แล้ว`;
+    return formatDate(iso);
   }
 
   // ช่องทางติดต่อที่ลูกค้ากรอก: ลิงก์ (Facebook) กดเปิดได้ / ข้อความอื่นแสดงตามที่กรอก
@@ -868,33 +1074,91 @@ async function initOrders() {
     return url ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener">${escapeHtml(c)}</a>` : escapeHtml(c);
   }
 
-  function payCell(o) {
-    if (!o.payment_status) return '<span class="muted">-</span>';
-    const canConfirm = o.status !== 'cancelled' && o.payment_status !== 'paid';
-    return `<div class="pay-cell">${paymentBadge(o.payment_status)}
-      ${canConfirm ? `<button type="button" class="btn btn-sm btn-confirm-pay" data-act="confirm">✅ ยืนยันออเดอร์</button>` : ''}</div>`;
+  const NEXT = {
+    pending:   { to: 'accepted',  label: '👍 รับออเดอร์' },
+    accepted:  { to: 'preparing', label: '👨‍🍳 เริ่มเตรียมอาหาร' },
+    preparing: { to: 'ready',     label: '🛵 พร้อมส่ง' },
+    ready:     { to: 'completed', label: '✅ ส่งสำเร็จ' }
+  };
+
+  function needsPayment(o) {
+    return o.payment_status && o.payment_status !== 'paid' && o.status !== 'cancelled';
+  }
+
+  function primaryAction(o) {
+    if (needsPayment(o)) {
+      const label = o.payment_status === 'waiting' ? '✅ ได้รับเงินแล้ว · ยืนยันออเดอร์' : '✅ ยืนยันออเดอร์';
+      return `<button type="button" class="btn btn-primary oc-next" data-act="confirm">${label}</button>`;
+    }
+    const n = NEXT[o.status];
+    return n ? `<button type="button" class="btn btn-primary oc-next" data-act="next" data-to="${n.to}">${n.label}</button>` : '';
+  }
+
+  function cardState(o) {
+    if (o.status === 'cancelled') return 'cancelled';
+    if (o.status === 'completed') return 'completed';
+    if (o.payment_status === 'waiting') return 'waiting';
+    if (o.payment_status === 'unpaid') return 'unpaid';
+    return o.status;
+  }
+
+  function statusSelect(o) {
+    return `<select class="status-select ${ORDER_STATUS[o.status]?.cls || ''}" data-act="status" aria-label="เปลี่ยนสถานะ ${escapeHtml(o.order_number)}">
+      ${Object.entries(ORDER_STATUS).map(([k, v]) =>
+        `<option value="${k}" ${k === o.status ? 'selected' : ''}>${escapeHtml(v.label)}</option>`).join('')}
+    </select>`;
+  }
+
+  function card(o) {
+    const items = o.shop_order_items || [];
+    const fee = Number(o.delivery_fee) || 0;
+    const hint = o.payment_status === 'waiting' && o.status !== 'cancelled'
+      ? '<p class="oc-hint">💰 ลูกค้าแจ้งว่าโอนแล้ว — เช็คยอดในแอปธนาคาร แล้วกดยืนยัน</p>'
+      : o.payment_status === 'unpaid' && o.status === 'pending'
+        ? '<p class="oc-hint muted">⏳ ลูกค้ายังไม่ได้กดแจ้งโอน</p>' : '';
+    return `
+      <article class="order-card oc-${cardState(o)}" data-id="${escapeHtml(o.id)}">
+        <header class="oc-head">
+          <div class="oc-title">
+            <strong class="oc-num mono">${escapeHtml(o.order_number)}</strong>
+            <span class="oc-time" title="${escapeHtml(formatDate(o.created_at))}">🕒 ${escapeHtml(timeAgo(o.created_at))}</span>
+          </div>
+          <span class="oc-store">🏪 ${escapeHtml(o.store_name)}</span>
+        </header>
+        <div class="oc-badges">${statusBadge(o.status)} ${paymentBadge(o.payment_status)}</div>
+        ${hint}
+
+        <ul class="oc-items">
+          ${items.map(i => `<li><span class="oc-qty">${Number(i.quantity)}×</span><span class="oc-name">${escapeHtml(i.product_name)}</span><span class="oc-sub">${formatPrice(i.subtotal)}</span></li>`).join('')
+            || '<li class="muted">ไม่มีรายการสินค้า</li>'}
+        </ul>
+        <div class="oc-total">
+          ${fee > 0 ? `<span class="muted">ค่าส่ง ${formatPrice(fee)}</span>` : '<span class="free-tag">ส่งฟรี</span>'}
+          <span>รวม <strong>${formatPrice(o.total_amount)}</strong></span>
+        </div>
+
+        <div class="oc-customer">
+          <div class="oc-row"><span aria-hidden="true">👤</span><strong>${escapeHtml(o.customer_name)}</strong></div>
+          <div class="oc-row oc-address"><span aria-hidden="true">📍</span><span>${escapeHtml(o.address)}</span></div>
+          <div class="oc-row"><span aria-hidden="true">📞</span><a href="tel:${escapeHtml(o.phone)}">${escapeHtml(o.phone)}</a></div>
+          ${o.contact ? `<div class="oc-row"><span aria-hidden="true">💬</span><span>${contactHtml(o.contact)}</span></div>` : ''}
+          ${o.note ? `<div class="oc-note">📝 ${escapeHtml(o.note)}</div>` : ''}
+        </div>
+
+        <footer class="oc-actions">
+          ${primaryAction(o)}
+          <div class="oc-more">
+            ${statusSelect(o)}
+            <button type="button" class="btn btn-sm btn-ghost" data-act="view">รายละเอียด</button>
+            <button type="button" class="btn btn-sm btn-danger-ghost" data-act="delete" aria-label="ลบ ${escapeHtml(o.order_number)}">🗑️</button>
+          </div>
+        </footer>
+      </article>`;
   }
 
   function render() {
-    tbody.innerHTML = orders.length ? orders.map(o => `
-      <tr data-id="${escapeHtml(o.id)}" class="${o.payment_status === 'waiting' && o.status !== 'cancelled' ? 'row-waiting' : ''}">
-        <td data-label="เลข Order"><strong class="mono">${escapeHtml(o.order_number)}</strong></td>
-        <td data-label="ร้านค้า">${escapeHtml(o.store_name)}</td>
-        <td data-label="ชื่อลูกค้า">${escapeHtml(o.customer_name)}</td>
-        <td data-label="เบอร์โทร / ติดต่อ"><a href="tel:${escapeHtml(o.phone)}">${escapeHtml(o.phone)}</a>
-          ${o.contact ? `<div class="contact-cell">💬 ${contactHtml(o.contact)}</div>` : ''}</td>
-        <td data-label="ยอดรวม" class="num">${formatPrice(o.total_amount)}</td>
-        <td data-label="วันที่สั่ง">${formatDate(o.created_at)}</td>
-        <td data-label="ชำระเงิน">${payCell(o)}</td>
-        <td data-label="สถานะ">${statusSelect(o)}</td>
-        <td data-label="">
-          <div class="row-actions">
-            <button type="button" class="btn btn-sm btn-ghost" data-act="view">ดูรายละเอียด</button>
-            <button type="button" class="btn btn-sm btn-danger-ghost" data-act="delete">🗑️ ลบ</button>
-          </div>
-        </td>
-      </tr>`).join('')
-      : '<tr><td colspan="9" class="muted center">ไม่พบคำสั่งซื้อ</td></tr>';
+    list.innerHTML = orders.length ? orders.map(card).join('')
+      : `<p class="order-empty">${tab === 'active' ? '🎉 ไม่มีออเดอร์ค้าง' : 'ไม่พบคำสั่งซื้อ'}</p>`;
   }
 
   // ตรวจยอดโอนแล้ว -> ชำระเงินแล้ว + รับออเดอร์แล้ว
@@ -908,40 +1172,29 @@ async function initOrders() {
     order.payment_status = 'paid';
     if (order.status === 'pending') order.status = 'accepted';
     showToast(`ยืนยันออเดอร์ ${order.order_number} แล้ว`, 'success');
-    render();
+    load();
   }
 
-  async function changeStatus(sel, order) {
-    const next = sel.value;
+  async function setStatus(order, next, { ask = true } = {}) {
     const prev = order.status;
     const label = ORDER_STATUS[next].label;
     let msg = `เปลี่ยนสถานะ ${order.order_number} เป็น "${label}" ?`;
     if (next === 'cancelled') msg += '\n\nระบบจะคืนสินค้าเข้าสต็อกอัตโนมัติ';
     if (prev === 'cancelled') msg += '\n\nระบบจะตัดสต็อกสินค้าอีกครั้ง';
-    if (!confirm(msg)) { sel.value = prev; return; }
+    if (ask && !confirm(msg)) return false;
 
-    sel.disabled = true;
     const { error } = await sb.rpc('shop_admin_update_order_status', { p_order_id: order.id, p_status: next });
-    sel.disabled = false;
-    if (error) {
-      sel.value = prev;
-      showToast(translateError(error), 'error', 5000);
-      return;
-    }
+    if (error) { showToast(translateError(error), 'error', 5000); return false; }
     order.status = next;
-    showToast(`อัปเดตสถานะเป็น "${label}" แล้ว`, 'success');
-    render();   // ปุ่มยืนยันออเดอร์ขึ้น/หายตามสถานะ
+    showToast(`${order.order_number} → "${label}"`, 'success');
+    load();
+    return true;
   }
 
   async function viewOrder(order) {
     const body = document.getElementById('orderDetail');
     document.getElementById('orderDialogTitle').textContent = order.order_number;
-    body.innerHTML = '<p class="muted">กำลังโหลด...</p>';
-    dialog.showModal();
-
-    const { data: items, error } = await sb.from('shop_order_items')
-      .select('product_name,price,quantity,subtotal').eq('order_id', order.id);
-
+    const items = order.shop_order_items || [];
     body.innerHTML = `
       <dl class="detail-list">
         <dt>ร้านค้า</dt><dd>${escapeHtml(order.store_name)}</dd>
@@ -957,16 +1210,16 @@ async function initOrders() {
         ${order.paid_at ? `<dt>ลูกค้าแจ้งโอนเมื่อ</dt><dd>${formatDate(order.paid_at)}</dd>` : ''}
         ${order.payment_confirmed_at ? `<dt>ยืนยันออเดอร์เมื่อ</dt><dd>${formatDate(order.payment_confirmed_at)}</dd>` : ''}
       </dl>
-      ${error ? `<p class="notice notice-error">${escapeHtml(translateError(error))}</p>` : `
       <table class="summary-table">
         <thead><tr><th>สินค้า</th><th class="num">ราคา</th><th class="num">จำนวน</th><th class="num">รวม</th></tr></thead>
         <tbody>${items.map(i => `
           <tr><td>${escapeHtml(i.product_name)}</td><td class="num">${formatPrice(i.price)}</td>
-              <td class="num">${i.quantity}</td><td class="num">${formatPrice(i.subtotal)}</td></tr>`).join('')}
+              <td class="num">${Number(i.quantity)}</td><td class="num">${formatPrice(i.subtotal)}</td></tr>`).join('')}
         </tbody>
       </table>
       ${Number(order.delivery_fee) > 0 ? `<div class="summary-row"><span>ค่าส่ง</span><span>${formatPrice(order.delivery_fee)}</span></div>` : ''}
-      <div class="summary-total"><span>ยอดรวม</span><strong>${formatPrice(order.total_amount)}</strong></div>`}`;
+      <div class="summary-total"><span>ยอดรวม</span><strong>${formatPrice(order.total_amount)}</strong></div>`;
+    if (!dialog.open) dialog.showModal();
   }
 
   /* ----- ลบ ----- */
@@ -988,19 +1241,38 @@ async function initOrders() {
     load();
   }
 
-  tbody.addEventListener('change', e => {
+  const findOrder = el => orders.find(o => o.id === el.closest('[data-id]')?.dataset.id);
+
+  list.addEventListener('change', async e => {
     if (e.target.dataset.act !== 'status') return;
-    const order = orders.find(o => o.id === e.target.closest('tr').dataset.id);
-    if (order) changeStatus(e.target, order);
+    const order = findOrder(e.target);
+    if (!order) return;
+    e.target.disabled = true;
+    const ok = await setStatus(order, e.target.value);
+    e.target.disabled = false;
+    if (!ok) e.target.value = order.status;
   });
-  tbody.addEventListener('click', e => {
-    const btn = e.target.closest('[data-act]');
-    if (!btn || btn.tagName !== 'BUTTON') return;
-    const order = orders.find(o => o.id === btn.closest('tr').dataset.id);
+  list.addEventListener('click', async e => {
+    const btn = e.target.closest('button[data-act]');
+    if (!btn) return;
+    const order = findOrder(btn);
     if (!order) return;
     if (btn.dataset.act === 'view') viewOrder(order);
     if (btn.dataset.act === 'delete') deleteOrder(order, btn);
     if (btn.dataset.act === 'confirm') confirmPayment(order, btn);
+    if (btn.dataset.act === 'next') {
+      btn.disabled = true;
+      const ok = await setStatus(order, btn.dataset.to, { ask: btn.dataset.to === 'completed' });
+      if (!ok) btn.disabled = false;
+    }
+  });
+  tabsEl.addEventListener('click', e => {
+    const b = e.target.closest('[data-tab]');
+    if (!b || b.dataset.tab === tab) return;
+    tab = b.dataset.tab;
+    renderTabs();
+    list.innerHTML = '<p class="muted center">กำลังโหลด...</p>';
+    load();
   });
   document.getElementById('closeOrderDialog').addEventListener('click', () => dialog.close());
   document.getElementById('loadMore').addEventListener('click', () => { page++; load(true); });
@@ -1008,10 +1280,24 @@ async function initOrders() {
   let t;
   search.addEventListener('input', () => { clearTimeout(t); t = setTimeout(() => load(), 300); });
   storeFilter.addEventListener('change', () => load());
-  statusFilter.addEventListener('change', () => load());
 
+  renderTabs();
   await load();
   subscribeNewOrders(() => load());
+  setInterval(() => { if (!document.hidden) render(); }, 60 * 1000);   // อัปเดต "x นาทีที่แล้ว"
+
+  // เปิดจากแจ้งเตือน: orders.html?open=<id>
+  const openId = params.get('open');
+  if (isUuid(openId)) {
+    const { data } = await sb.from('shop_orders')
+      .select('*, shop_order_items(product_name,quantity,price,subtotal)').eq('id', openId).maybeSingle();
+    if (data) {
+      const el = list.querySelector(`[data-id="${CSS.escape(openId)}"]`);
+      if (el) { el.scrollIntoView({ block: 'center' }); el.classList.add('flash'); }
+      else viewOrder(data);
+    }
+    history.replaceState(null, '', location.pathname);
+  }
 }
 
 /* =====================================================================
@@ -1311,6 +1597,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   initShell();
   if (!(await Admin.requireAdmin())) return;
   OrderAlert.start();
+  AdminPush.start();
 
   try {
     if (page === 'dashboard') { initShopQr(); await initDashboard(); }

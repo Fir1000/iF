@@ -59,7 +59,7 @@ async function initLoginPage() {
   document.getElementById('backToLogin').addEventListener('click', () => switchTab('login'));
 
   async function goAfterLogin() {
-    if (await Auth.isAdmin()) { location.replace(next.startsWith('admin/') ? next : 'admin/dashboard.html'); return; }
+    if (await Auth.isAdmin()) { location.replace(next.startsWith('admin/') ? next : 'admin/orders.html'); return; }
     location.replace(next && !next.startsWith('admin/') ? next : 'my-orders.html');
   }
 

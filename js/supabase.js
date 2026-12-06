@@ -197,7 +197,7 @@ async function initAccountLink() {
 
   const session = await Auth.session().catch(() => null);
   if (!session) { set(Auth.loginUrl(), 'เข้าสู่ระบบ'); return; }
-  if (await Auth.isAdmin()) set('admin/dashboard.html', 'หลังร้าน');
+  if (await Auth.isAdmin()) set('admin/orders.html', 'หลังร้าน');
   else set('my-orders.html', 'คำสั่งซื้อของฉัน');
 }
 
